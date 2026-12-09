@@ -85,6 +85,9 @@ func NewMessageStore() (*MessageStore, error) {
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
 	`)
+	if err == nil {
+		err = createCallsTable(db)
+	}
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
@@ -429,6 +432,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
 
+	if call, ok := callFromMessage(client, msg.Info.ID, msg.Info.Chat, msg.Info.IsFromMe, msg.Info.Timestamp, msg.Message); ok {
+		if err := messageStore.StoreCall(call); err != nil {
+			logger.Warnf("Failed to store call: %v", err)
+		}
+	}
+
 	// Skip if there's no content and no media
 	if content == "" && mediaType == "" {
 		return
@@ -724,6 +733,26 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for downloading media
+	// Replays the account's app state so call log entries already on it are stored (POST).
+	http.HandleFunc("/api/calls/sync", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		count := func() int {
+			var n int
+			messageStore.db.QueryRow("SELECT COUNT(*) FROM calls").Scan(&n)
+			return n
+		}
+		before := count()
+		client.EmitAppStateEventsOnFullSync = true
+		patches := resyncAppState(client, count)
+		client.EmitAppStateEventsOnFullSync = false
+		after := count()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{"patches": patches, "calls": after, "added": after - before})
+	})
+
 	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
@@ -834,9 +863,16 @@ func main() {
 	}
 	defer messageStore.Close()
 
-	// Setup event handling for messages and history sync
+	// Setup event handling for messages, history sync and calls
+	callTracker := NewCallTracker()
 	client.AddEventHandler(func(evt interface{}) {
+		if callTracker.Handle(client, messageStore, evt, logger) {
+			return
+		}
 		switch v := evt.(type) {
+		case *events.AppState:
+			handleCallAppState(client, messageStore, v, logger)
+
 		case *events.Message:
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
@@ -1008,6 +1044,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 // Handle history sync events
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
 	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
+	storeHistoryCalls(client, messageStore, historySync.Data.GetCallLogRecords(), logger)
 
 	syncedCount := 0
 	for _, conversation := range historySync.Data.Conversations {
@@ -1074,6 +1111,12 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 
 				// Log the message content for debugging
 				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
+
+				if call, ok := historyCall(client, jid, msg.Message); ok {
+					if err := messageStore.StoreCall(call); err != nil {
+						logger.Warnf("Failed to store history call: %v", err)
+					}
+				}
 
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
