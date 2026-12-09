@@ -1087,8 +1087,20 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					if msg.Message.Key.FromMe != nil {
 						isFromMe = *msg.Message.Key.FromMe
 					}
-					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
-						sender = *msg.Message.Key.Participant
+					// In groups, history sync often sets only the message's participant, not the key's.
+					// Store the bare user part (number or LID), the same as for live messages.
+					participant := ""
+					if msg.Message.Key.Participant != nil {
+						participant = *msg.Message.Key.Participant
+					}
+					if participant == "" && msg.Message.Participant != nil {
+						participant = *msg.Message.Participant
+					}
+					if pj, err := types.ParseJID(participant); participant != "" && err == nil {
+						participant = pj.User
+					}
+					if !isFromMe && participant != "" {
+						sender = participant
 					} else if isFromMe {
 						sender = client.Store.ID.User
 					} else {
